@@ -1,11 +1,16 @@
-# OpenRGB SteelSeries GameSense Plugin
+# OpenRGB SteelSeries GG Plugin
 
-Keeps OpenRGB's Direct mode colors applied on SteelSeries 8-zone keyboards (Apex 3 and Apex 3 TKL)
-while SteelSeries GG is running. This plugin is mainly for people who need GG open for other
-features like Sonar.
+Stop SteelSeries GG from overriding your keyboard's RGB colors when using OpenRGB.
 
-The plugin attaches to OpenRGB's existing Apex controller and sends its Direct mode colors to GG
-through the local GameSense API.
+If you want to control your **SteelSeries Apex 3** or **Apex 3 TKL** lighting with OpenRGB while keeping **SteelSeries GG** open for features like **Sonar**, GG normally fights OpenRGB and resets your colors back to its own profile.
+
+This plugin fixes that automatically, install it, set your preset in OpenRGB as usual, and your lighting stays put while GG runs in the background.
+
+### Supported Keyboards (verified)
+- SteelSeries Apex 3
+- SteelSeries Apex 3 TKL
+
+*(Uses OpenRGB's **Direct** mode. Switching to a built-in hardware effect like Rainbow Wave, or closing OpenRGB, automatically hands lighting control back to SteelSeries GG.)*
 
 ## Download
 
