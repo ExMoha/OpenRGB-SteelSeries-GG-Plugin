@@ -57,6 +57,7 @@ static void TestClientLifecycleAndRecovery()
     int                     event_count     = 0;
     int                     stop_count      = 0;
     int                     fail_next_event = 0;
+    int                     slow_next_event = 0;
     json                    last_frame;
 
     server.Post("/game_metadata", [&](const httplib::Request&, httplib::Response& res)
@@ -75,15 +76,29 @@ static void TestClientLifecycleAndRecovery()
 
     server.Post("/game_event", [&](const httplib::Request& req, httplib::Response& res)
     {
-        std::lock_guard<std::mutex> lock(srv_mutex);
-
-        if(fail_next_event > 0)
+        bool should_delay = false;
         {
-            fail_next_event--;
-            res.status = 500;
-            return;
+            std::lock_guard<std::mutex> lock(srv_mutex);
+
+            if(slow_next_event > 0)
+            {
+                slow_next_event--;
+                should_delay = true;
+            }
+            else if(fail_next_event > 0)
+            {
+                fail_next_event--;
+                res.status = 500;
+                return;
+            }
         }
 
+        if(should_delay)
+        {
+            std::this_thread::sleep_for(350ms);
+        }
+
+        std::lock_guard<std::mutex> lock(srv_mutex);
         event_count++;
         json body = json::parse(req.body, nullptr, false);
         if(body.contains("data") && body["data"].contains("frame"))
@@ -110,7 +125,7 @@ static void TestClientLifecycleAndRecovery()
     std::string props_json = std::string(R"({"address":"127.0.0.1:)") + std::to_string(port) + R"("})";
 
     {
-        SteelSeriesGameSense gs(nullptr, [=] { return props_json; });
+        SteelSeriesGameSense gs(nullptr, [=] { return props_json; }, 200ms);
 
         std::vector<RGBColor> red(GAMESENSE_ZONE_COUNT, ToRGBColor(255, 0, 0));
         gs.SendColors(red);
@@ -145,6 +160,44 @@ static void TestClientLifecycleAndRecovery()
             assert(srv_cv.wait_for(lock, 3s, [&] { return event_count > prev_events; }));
             assert(metadata_count == 1);
             assert(bind_count == 1);
+            assert(last_frame["z0"]["blue"] == 255);
+        }
+
+        // Simulate a slow Engine (read timeout): should keep registration and NOT re-register
+        {
+            std::lock_guard<std::mutex> lock(srv_mutex);
+            slow_next_event = 1;
+            prev_events     = event_count;
+        }
+
+        std::vector<RGBColor> green(GAMESENSE_ZONE_COUNT, ToRGBColor(0, 255, 0));
+        gs.SendColors(green);
+
+        // Wait for the delayed request + retry keepalive to succeed without re-registering
+        {
+            std::unique_lock<std::mutex> lock(srv_mutex);
+            assert(srv_cv.wait_for(lock, 4s, [&] { return event_count >= prev_events + 2; }));
+            assert(metadata_count == 1);
+            assert(bind_count == 1);
+            assert(last_frame["z0"]["green"] == 255);
+        }
+
+        // Simulate persistent HTTP 500 (e.g. lost registration): SHOULD re-register
+        {
+            std::lock_guard<std::mutex> lock(srv_mutex);
+            fail_next_event = 2;
+            prev_events     = event_count;
+        }
+
+        std::vector<RGBColor> white(GAMESENSE_ZONE_COUNT, ToRGBColor(255, 255, 255));
+        gs.SendColors(white);
+
+        {
+            std::unique_lock<std::mutex> lock(srv_mutex);
+            assert(srv_cv.wait_for(lock, 4s, [&] { return event_count > prev_events; }));
+            assert(metadata_count == 2);
+            assert(bind_count == 2);
+            assert(last_frame["z0"]["red"] == 255);
             assert(last_frame["z0"]["blue"] == 255);
         }
 

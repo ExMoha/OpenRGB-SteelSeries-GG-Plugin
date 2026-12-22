@@ -33,7 +33,9 @@ class SteelSeriesGameSense
 public:
     using CorePropsReader = std::function<std::string()>;
 
-    SteelSeriesGameSense(OpenRGBPluginAPIInterface* api, CorePropsReader props_reader = ReadCoreProps);
+    SteelSeriesGameSense(OpenRGBPluginAPIInterface* api,
+                         CorePropsReader props_reader = ReadCoreProps,
+                         std::chrono::milliseconds io_timeout = std::chrono::seconds(5));
     ~SteelSeriesGameSense();
 
     /*-----------------------------------------------------*\
@@ -55,9 +57,17 @@ public:
     static std::string ReadCoreProps();
 
 private:
+    enum class PostResult
+    {
+        Ok,
+        Timeout,
+        ConnectionError,
+        HttpError
+    };
+
     bool        Register();
-    bool        Post(const char* uri, const std::string& body, std::string& error_detail);
-    bool        SendColorEvent(const std::vector<RGBColor>& colors, std::string& error_detail);
+    PostResult  Post(const char* uri, const std::string& body, std::string& error_detail);
+    PostResult  SendColorEvent(const std::vector<RGBColor>& colors, std::string& error_detail);
     bool        DeliverColors(const std::vector<RGBColor>& colors);
     void        EnsureClient();
     void        ResetClient();
@@ -65,6 +75,7 @@ private:
 
     OpenRGBPluginAPIInterface*                          api;
     CorePropsReader                                     read_core_props;
+    std::chrono::milliseconds                           io_timeout;
 
     /*-----------------------------------------------------*\
     | Shared state (mutex held only for state handoff,      |
