@@ -31,7 +31,7 @@ win32 {
     OBJECTS_DIR = _intermediate_$$DESTDIR/.obj
     MOC_DIR     = _intermediate_$$DESTDIR/.moc
 
-    LIBS    += -lws2_32
+    LIBS    += -lws2_32 -lshell32 -lole32
     DEFINES += WIN32 _WIN32_WINNT=0x0A00 _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN NOMINMAX
 }
 

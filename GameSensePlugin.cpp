@@ -30,9 +30,9 @@ OpenRGBPluginInfo GameSensePlugin::GetPluginInfo()
 
     info.Name           = "SteelSeries GameSense";
     info.Description    = "Keeps SteelSeries 8-zone keyboard colors while SteelSeries GG is running";
-    info.Version        = "1.0";
+    info.Version        = "1.1";
     info.Commit         = "";
-    info.URL            = "https://gitlab.com/xmo4/OpenRGB-GameSensePlugin";
+    info.URL            = "https://github.com/ExMoha/OpenRGB-SteelSeries-GG-Plugin";
 
     /*-----------------------------------------------------*\
     | No UI: an out-of-range location tells OpenRGB not to  |
@@ -77,13 +77,16 @@ void GameSensePlugin::Unload()
         /*-------------------------------------------------*\
         | Only touch controllers that still exist           |
         \*-------------------------------------------------*/
-        std::vector<RGBControllerInterface*> current = api->GetRGBControllers();
-
-        for(RGBControllerInterface* controller : attached)
+        if(api != nullptr)
         {
-            if(std::find(current.begin(), current.end(), controller) != current.end())
+            std::vector<RGBControllerInterface*> current = api->GetRGBControllers();
+
+            for(RGBControllerInterface* controller : attached)
             {
-                controller->UnregisterUpdateCallback(this);
+                if(std::find(current.begin(), current.end(), controller) != current.end())
+                {
+                    controller->UnregisterUpdateCallback(this);
+                }
             }
         }
 
@@ -103,46 +106,65 @@ void GameSensePlugin::Unload()
 
 void GameSensePlugin::AttachControllers()
 {
-    std::lock_guard<std::mutex> lock(attached_mutex);
+    std::vector<RGBControllerInterface*> to_sync;
+    bool                                 none_attached = false;
 
-    std::vector<RGBControllerInterface*> current = api->GetRGBControllers();
-
-    /*-----------------------------------------------------*\
-    | Forget controllers that were removed (rescan), without|
-    | calling into them as they may already be freed.       |
-    \*-----------------------------------------------------*/
-    attached.erase(std::remove_if(attached.begin(), attached.end(), [&](RGBControllerInterface* controller)
     {
-        return(std::find(current.begin(), current.end(), controller) == current.end());
-    }), attached.end());
+        std::lock_guard<std::mutex> lock(attached_mutex);
 
-    for(RGBControllerInterface* controller : current)
-    {
-        if(IsEightZoneApex(controller) && std::find(attached.begin(), attached.end(), controller) == attached.end())
+        std::vector<RGBControllerInterface*> current = api->GetRGBControllers();
+
+        /*-------------------------------------------------*\
+        | Forget controllers that were removed (rescan),    |
+        | without calling into them as they may already be  |
+        | freed.                                            |
+        \*-------------------------------------------------*/
+        attached.erase(std::remove_if(attached.begin(), attached.end(), [&](RGBControllerInterface* controller)
         {
-            controller->RegisterUpdateCallback(ControllerUpdated, this);
-            attached.push_back(controller);
+            return(std::find(current.begin(), current.end(), controller) == current.end());
+        }), attached.end());
 
-            api->LogEntry(__FILE__, __LINE__, LL_INFO, "[GameSense Plugin] Mirroring %s to GameSense", controller->GetName().c_str());
-
-            /*---------------------------------------------*\
-            | A profile may have been applied before we     |
-            | attached; push the current state now. All     |
-            | black means OpenRGB has no state yet, so      |
-            | leave GG's lighting alone in that case.       |
-            \*---------------------------------------------*/
-            bool has_color = false;
-
-            for(unsigned int led_idx = 0; led_idx < GAMESENSE_ZONE_COUNT; led_idx++)
+        for(RGBControllerInterface* controller : current)
+        {
+            if(IsEightZoneApex(controller) && std::find(attached.begin(), attached.end(), controller) == attached.end())
             {
-                has_color = has_color || (controller->GetColor(led_idx) != 0);
-            }
+                controller->RegisterUpdateCallback(ControllerUpdated, this);
+                attached.push_back(controller);
 
-            if(has_color)
-            {
-                ControllerUpdated(this, RGBCONTROLLER_UPDATE_REASON_UPDATELEDS, controller);
+                api->LogEntry(__FILE__, __LINE__, LL_INFO, "[GameSense Plugin] Mirroring %s to GameSense", controller->GetName().c_str());
+
+                /*-----------------------------------------*\
+                | A profile may have been applied before we |
+                | attached; push the current state now. All |
+                | black means OpenRGB has no state yet, so  |
+                | leave GG's lighting alone in that case.   |
+                \*-----------------------------------------*/
+                bool has_color = false;
+
+                for(unsigned int led_idx = 0; led_idx < GAMESENSE_ZONE_COUNT; led_idx++)
+                {
+                    has_color = has_color || (controller->GetColor(led_idx) != 0);
+                }
+
+                if(has_color)
+                {
+                    to_sync.push_back(controller);
+                }
             }
         }
+
+        none_attached = attached.empty();
+    }
+
+    if(none_attached)
+    {
+        gamesense->Stop();
+        return;
+    }
+
+    for(RGBControllerInterface* controller : to_sync)
+    {
+        ControllerUpdated(this, RGBCONTROLLER_UPDATE_REASON_UPDATELEDS, controller);
     }
 }
 

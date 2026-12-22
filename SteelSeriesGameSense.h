@@ -11,8 +11,10 @@
 
 #pragma once
 
-#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -21,17 +23,24 @@
 
 #define GAMESENSE_ZONE_COUNT        8
 
+namespace httplib
+{
+    class Client;
+}
+
 class SteelSeriesGameSense
 {
 public:
-    SteelSeriesGameSense(OpenRGBPluginAPIInterface* api);
+    using CorePropsReader = std::function<std::string()>;
+
+    SteelSeriesGameSense(OpenRGBPluginAPIInterface* api, CorePropsReader props_reader = ReadCoreProps);
     ~SteelSeriesGameSense();
 
     /*-----------------------------------------------------*\
-    | Returns false if Engine is unavailable; the keepalive |
-    | thread keeps retrying with the latest colors.         |
+    | Queues colors for the worker thread (non-blocking).   |
+    | Rapid updates coalesce to the latest frame.           |
     \*-----------------------------------------------------*/
-    bool        SendColors(const std::vector<RGBColor>& colors);
+    void        SendColors(const std::vector<RGBColor>& colors);
 
     /*-----------------------------------------------------*\
     | Hand lighting back to GG                              |
@@ -47,20 +56,39 @@ public:
 
 private:
     bool        Register();
-    bool        Post(const char* uri, const std::string& body);
-    bool        SendLastColors();
-    void        KeepaliveThreadFunction();
+    bool        Post(const char* uri, const std::string& body, std::string& error_detail);
+    bool        SendColorEvent(const std::vector<RGBColor>& colors, std::string& error_detail);
+    bool        DeliverColors(const std::vector<RGBColor>& colors);
+    void        EnsureClient();
+    void        ResetClient();
+    void        WorkerThreadFunction();
 
     OpenRGBPluginAPIInterface*                          api;
+    CorePropsReader                                     read_core_props;
 
+    /*-----------------------------------------------------*\
+    | Shared state (mutex held only for state handoff,      |
+    | never across network I/O)                             |
+    \*-----------------------------------------------------*/
     std::mutex                                          mutex;
-    std::vector<RGBColor>                               last_colors;
-    std::chrono::time_point<std::chrono::steady_clock>  retry_after;
+    std::condition_variable                             cv;
+    std::vector<RGBColor>                               desired_colors;
+    bool                                                active;
+    bool                                                colors_dirty;
+    bool                                                stop_pending;
+    bool                                                running;
+
+    /*-----------------------------------------------------*\
+    | Worker-thread-only state                              |
+    \*-----------------------------------------------------*/
+    std::unique_ptr<httplib::Client>                    client;
     int                                                 port;
     unsigned int                                        event_value;
     bool                                                registered;
-    bool                                                active;
+    bool                                                connection_logged_down;
+    std::chrono::steady_clock::time_point               retry_after;
+    std::chrono::seconds                                retry_delay;
+    std::chrono::steady_clock::time_point               next_keepalive;
 
-    std::atomic<bool>                                   keepalive_thread_run;
-    std::thread                                         keepalive_thread;
+    std::thread                                         worker_thread;
 };

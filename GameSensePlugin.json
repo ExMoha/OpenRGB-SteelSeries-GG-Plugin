@@ -1,8 +1,8 @@
 {
     "Id": "org.openrgb.plugin.steelseries-gamesense",
     "Name": "SteelSeries GameSense",
-    "Url": "https://gitlab.com/xmo4/OpenRGB-GameSensePlugin",
-    "VersionStr": "1.0",
+    "Url": "https://github.com/ExMoha/OpenRGB-SteelSeries-GG-Plugin",
+    "VersionStr": "1.1",
     "Commit": "",
     "OpenRGBPluginAPIVersion": 5
 }

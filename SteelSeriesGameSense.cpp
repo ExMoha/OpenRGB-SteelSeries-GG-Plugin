@@ -9,7 +9,9 @@
 |   SPDX-License-Identifier: GPL-2.0-or-later               |
 \*---------------------------------------------------------*/
 
+#include <algorithm>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 
 #include <nlohmann/json.hpp>
@@ -18,6 +20,10 @@
 #include "LogManager.h"
 #include "SteelSeriesGameSense.h"
 
+#ifdef _WIN32
+#include <shlobj.h>
+#endif
+
 using json = nlohmann::json;
 using namespace std::chrono_literals;
 
@@ -25,9 +31,19 @@ using namespace std::chrono_literals;
 #define GAMESENSE_EVENT             "LIGHTING"
 #define GAMESENSE_HOST              "127.0.0.1"
 #define GAMESENSE_DEINIT_MS         60000
-#define GAMESENSE_RETRY_PERIOD      5s
-#define GAMESENSE_KEEPALIVE_PERIOD  2s
+#define GAMESENSE_RETRY_INITIAL     1s
+#define GAMESENSE_RETRY_MAX         5s
+#define GAMESENSE_KEEPALIVE_PERIOD  1s
 #define GAMESENSE_MAX_PROPS_SIZE    4096
+
+#define GAMESENSE_LOG(level, ...)                                           \
+    do                                                                      \
+    {                                                                       \
+        if(api != nullptr)                                                  \
+        {                                                                   \
+            api->LogEntry(__FILE__, __LINE__, level, __VA_ARGS__);          \
+        }                                                                   \
+    } while(0)
 
 static const char* zone_names[GAMESENSE_ZONE_COUNT] =
 {
@@ -37,15 +53,40 @@ static const char* zone_names[GAMESENSE_ZONE_COUNT] =
 std::string SteelSeriesGameSense::ReadCoreProps()
 {
 #ifdef _WIN32
-    const char* program_data = std::getenv("PROGRAMDATA");
+    std::filesystem::path base_path;
+    PWSTR                 known_path = nullptr;
 
-    if(program_data == NULL)
+    if(SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramData, KF_FLAG_DEFAULT, nullptr, &known_path)) && known_path != nullptr)
+    {
+        base_path = known_path;
+        CoTaskMemFree(known_path);
+    }
+    else
+    {
+        if(known_path != nullptr)
+        {
+            CoTaskMemFree(known_path);
+        }
+
+        const char* program_data = std::getenv("PROGRAMDATA");
+
+        if(program_data == nullptr)
+        {
+            return("");
+        }
+
+        base_path = program_data;
+    }
+
+    std::filesystem::path props_path = base_path / L"SteelSeries" / L"SteelSeries Engine 3" / L"coreProps.json";
+    std::ifstream         file(props_path, std::ios::binary);
+
+    if(!file.is_open())
     {
         return("");
     }
 
-    std::ifstream file(std::string(program_data) + "\\SteelSeries\\SteelSeries Engine 3\\coreProps.json", std::ios::binary);
-    std::string   contents(GAMESENSE_MAX_PROPS_SIZE, '\0');
+    std::string contents(GAMESENSE_MAX_PROPS_SIZE, '\0');
 
     file.read(&contents[0], GAMESENSE_MAX_PROPS_SIZE);
     contents.resize((size_t)file.gcount());
@@ -77,7 +118,7 @@ bool SteelSeriesGameSense::ParseLoopbackAddress(const std::string& core_props, i
 
     const std::string port_str  = address.substr(prefix.size());
 
-    if(port_str.empty() || port_str.size() > 5 || port_str.find_first_not_of("0123456789") != std::string::npos)
+    if(port_str.empty() || port_str.size() > 5 || port_str[0] == '0' || port_str.find_first_not_of("0123456789") != std::string::npos)
     {
         return(false);
     }
@@ -93,66 +134,115 @@ bool SteelSeriesGameSense::ParseLoopbackAddress(const std::string& core_props, i
     return(true);
 }
 
-SteelSeriesGameSense::SteelSeriesGameSense(OpenRGBPluginAPIInterface* api_ptr)
+SteelSeriesGameSense::SteelSeriesGameSense(OpenRGBPluginAPIInterface* api_ptr, CorePropsReader props_reader)
 {
     api                     = api_ptr;
+    read_core_props         = props_reader ? std::move(props_reader) : CorePropsReader(ReadCoreProps);
+    active                  = false;
+    colors_dirty            = false;
+    stop_pending            = false;
+    running                 = true;
+
     port                    = 0;
     event_value             = 0;
     registered              = false;
-    active                  = false;
+    connection_logged_down  = false;
+    retry_delay             = GAMESENSE_RETRY_INITIAL;
 
-    keepalive_thread_run    = true;
-    keepalive_thread        = std::thread(&SteelSeriesGameSense::KeepaliveThreadFunction, this);
+    worker_thread           = std::thread(&SteelSeriesGameSense::WorkerThreadFunction, this);
 }
 
 SteelSeriesGameSense::~SteelSeriesGameSense()
 {
-    keepalive_thread_run = false;
-    keepalive_thread.join();
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        running      = false;
+        stop_pending = stop_pending || active;
+        active       = false;
+        colors_dirty = false;
+    }
 
-    Stop();
+    cv.notify_one();
+
+    if(worker_thread.joinable())
+    {
+        worker_thread.join();
+    }
 }
 
-bool SteelSeriesGameSense::Post(const char* uri, const std::string& body)
+void SteelSeriesGameSense::EnsureClient()
+{
+    if(client || port == 0)
+    {
+        return;
+    }
+
+    client = std::make_unique<httplib::Client>(GAMESENSE_HOST, port);
+    client->set_keep_alive(true);
+    client->set_connection_timeout(0, 300000);
+    client->set_read_timeout(1, 0);
+    client->set_write_timeout(1, 0);
+}
+
+void SteelSeriesGameSense::ResetClient()
+{
+    client.reset();
+}
+
+bool SteelSeriesGameSense::Post(const char* uri, const std::string& body, std::string& error_detail)
 {
     if(port == 0)
     {
+        error_detail = "no port";
         return(false);
     }
 
-    /*-----------------------------------------------------*\
-    | Short timeouts, Engine is local and this is called    |
-    | from the device update path                           |
-    \*-----------------------------------------------------*/
-    httplib::Client client(GAMESENSE_HOST, port);
+    EnsureClient();
 
-    client.set_connection_timeout(0, 300000);
-    client.set_read_timeout(1, 0);
-    client.set_write_timeout(1, 0);
+    httplib::Result result = client->Post(uri, body, "application/json");
 
-    httplib::Result result = client.Post(uri, body, "application/json");
+    if(!result)
+    {
+        error_detail = httplib::to_string(result.error());
+        ResetClient();
+        return(false);
+    }
 
-    return(result && result->status == 200);
+    if(result->status != 200)
+    {
+        error_detail = "HTTP " + std::to_string(result->status);
+        return(false);
+    }
+
+    return(true);
 }
 
 bool SteelSeriesGameSense::Register()
 {
-    registered = false;
-
-    if(std::chrono::steady_clock::now() < retry_after)
-    {
-        return(false);
-    }
+    int new_port = 0;
 
     /*-----------------------------------------------------*\
     | Re-read every attempt: Engine picks a new port each   |
     | time it starts.                                       |
     \*-----------------------------------------------------*/
-    if(!ParseLoopbackAddress(ReadCoreProps(), port))
+    if(!ParseLoopbackAddress(read_core_props(), new_port))
     {
-        port        = 0;
-        retry_after = std::chrono::steady_clock::now() + GAMESENSE_RETRY_PERIOD;
+        if(!connection_logged_down)
+        {
+            GAMESENSE_LOG(LL_WARNING, "[GameSense Plugin] Engine address unavailable in coreProps.json");
+            connection_logged_down = true;
+        }
+
+        port       = 0;
+        registered = false;
+        ResetClient();
         return(false);
+    }
+
+    if(new_port != port)
+    {
+        port = new_port;
+        ResetClient();
     }
 
     json metadata =
@@ -184,29 +274,38 @@ bool SteelSeriesGameSense::Register()
         { "handlers",       handlers        }
     };
 
-    if(!Post("/game_metadata", metadata.dump()) || !Post("/bind_game_event", binding.dump()))
+    std::string error_detail;
+
+    if(!Post("/game_metadata", metadata.dump(), error_detail) || !Post("/bind_game_event", binding.dump(), error_detail))
     {
-        retry_after = std::chrono::steady_clock::now() + GAMESENSE_RETRY_PERIOD;
+        if(!connection_logged_down)
+        {
+            GAMESENSE_LOG(LL_WARNING, "[GameSense Plugin] Failed to register with Engine at %s:%d (%s)", GAMESENSE_HOST, port, error_detail.c_str());
+            connection_logged_down = true;
+        }
+
+        registered = false;
         return(false);
     }
 
-    api->LogEntry(__FILE__, __LINE__, LL_INFO, "[GameSense Plugin] Registered with Engine at %s:%d", GAMESENSE_HOST, port);
+    GAMESENSE_LOG(LL_INFO, "[GameSense Plugin] Registered with Engine at %s:%d", GAMESENSE_HOST, port);
 
-    registered = true;
+    registered             = true;
+    connection_logged_down = false;
     return(true);
 }
 
-bool SteelSeriesGameSense::SendLastColors()
+bool SteelSeriesGameSense::SendColorEvent(const std::vector<RGBColor>& colors, std::string& error_detail)
 {
     json frame = json::object();
 
-    for(unsigned int zone_idx = 0; zone_idx < GAMESENSE_ZONE_COUNT && zone_idx < last_colors.size(); zone_idx++)
+    for(unsigned int zone_idx = 0; zone_idx < GAMESENSE_ZONE_COUNT && zone_idx < colors.size(); zone_idx++)
     {
         frame["z" + std::to_string(zone_idx)] =
         {
-            { "red",   RGBGetRValue(last_colors[zone_idx]) },
-            { "green", RGBGetGValue(last_colors[zone_idx]) },
-            { "blue",  RGBGetBValue(last_colors[zone_idx]) }
+            { "red",   RGBGetRValue(colors[zone_idx]) },
+            { "green", RGBGetGValue(colors[zone_idx]) },
+            { "blue",  RGBGetBValue(colors[zone_idx]) }
         };
     }
 
@@ -222,84 +321,207 @@ bool SteelSeriesGameSense::SendLastColors()
         { "data",  { { "value", event_value }, { "frame", frame } } }
     };
 
-    return(Post("/game_event", event.dump()));
+    return(Post("/game_event", event.dump(), error_detail));
 }
 
-bool SteelSeriesGameSense::SendColors(const std::vector<RGBColor>& colors)
+bool SteelSeriesGameSense::DeliverColors(const std::vector<RGBColor>& colors)
 {
-    std::lock_guard<std::mutex> lock(mutex);
+    std::string error_detail;
 
-    /*-----------------------------------------------------*\
-    | Mode/brightness changes re-signal unchanged colors;   |
-    | the keepalive already re-sends them.                  |
-    \*-----------------------------------------------------*/
-    if(active && registered && colors == last_colors)
+    if(registered)
     {
-        return(true);
-    }
+        if(SendColorEvent(colors, error_detail))
+        {
+            return(true);
+        }
 
-    last_colors = colors;
+        /*-------------------------------------------------*\
+        | Retry once on a fresh socket before tearing down  |
+        | registration (handles keep-alive idle close or a  |
+        | brief Engine hiccup without resetting handlers).  |
+        \*-------------------------------------------------*/
+        ResetClient();
 
-    /*-----------------------------------------------------*\
-    | One re-register attempt covers an Engine restart      |
-    | (new port, registration lost).                        |
-    \*-----------------------------------------------------*/
-    bool sent = (registered || Register()) && SendLastColors();
+        if(SendColorEvent(colors, error_detail))
+        {
+            return(true);
+        }
 
-    if(!sent && registered)
-    {
-        sent = Register() && SendLastColors();
-    }
+        if(!connection_logged_down)
+        {
+            GAMESENSE_LOG(LL_WARNING, "[GameSense Plugin] GameSense event failed (%s), re-registering", error_detail.c_str());
+            connection_logged_down = true;
+        }
 
-    if(!sent)
-    {
         registered = false;
     }
 
-    /*-----------------------------------------------------*\
-    | Stay active even if Engine isn't up yet: the          |
-    | keepalive thread applies these colors once it is.     |
-    \*-----------------------------------------------------*/
-    active = true;
-    return(sent);
+    if(!Register())
+    {
+        return(false);
+    }
+
+    if(!SendColorEvent(colors, error_detail))
+    {
+        if(!connection_logged_down)
+        {
+            GAMESENSE_LOG(LL_WARNING, "[GameSense Plugin] GameSense event failed after register (%s)", error_detail.c_str());
+            connection_logged_down = true;
+        }
+
+        registered = false;
+        return(false);
+    }
+
+    return(true);
+}
+
+void SteelSeriesGameSense::SendColors(const std::vector<RGBColor>& colors)
+{
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+
+        /*-------------------------------------------------*\
+        | Mode/brightness changes re-signal unchanged       |
+        | colors; the keepalive already re-sends them.      |
+        \*-------------------------------------------------*/
+        if(active && !stop_pending && colors == desired_colors)
+        {
+            return;
+        }
+
+        desired_colors  = colors;
+        active          = true;
+        stop_pending    = false;
+        colors_dirty    = true;
+    }
+
+    cv.notify_one();
 }
 
 void SteelSeriesGameSense::Stop()
 {
-    std::lock_guard<std::mutex> lock(mutex);
-
-    if(active && registered)
     {
-        Post("/stop_game", json({ { "game", GAMESENSE_GAME } }).dump());
-    }
-
-    active = false;
-}
-
-void SteelSeriesGameSense::KeepaliveThreadFunction()
-{
-    while(keepalive_thread_run.load())
-    {
-        std::this_thread::sleep_for(GAMESENSE_KEEPALIVE_PERIOD);
-
         std::lock_guard<std::mutex> lock(mutex);
 
-        if(!keepalive_thread_run.load() || !active)
+        if(!active && !stop_pending)
         {
-            continue;
+            return;
         }
 
-        /*-------------------------------------------------*\
-        | Re-send colors rather than a bare heartbeat: it   |
-        | keeps the event alive and undoes Prism loading    |
-        | its own profile over ours. If Engine restarted,   |
-        | re-register first.                                |
-        \*-------------------------------------------------*/
-        if(!(registered && SendLastColors()))
+        active          = false;
+        colors_dirty    = false;
+        stop_pending    = true;
+    }
+
+    cv.notify_one();
+}
+
+void SteelSeriesGameSense::WorkerThreadFunction()
+{
+    for(;;)
+    {
+        bool                  do_stop        = false;
+        bool                  do_send        = false;
+        bool                  is_shutdown    = false;
+        std::vector<RGBColor> colors_to_send;
+
         {
-            if(!(Register() && SendLastColors()))
+            std::unique_lock<std::mutex> lock(mutex);
+
+            auto now = std::chrono::steady_clock::now();
+
+            if(!running)
             {
-                registered = false;
+                is_shutdown  = true;
+                do_stop      = stop_pending;
+                stop_pending = false;
+            }
+            else if(stop_pending)
+            {
+                do_stop      = true;
+                stop_pending = false;
+            }
+            else if(active && colors_dirty && (registered || now >= retry_after))
+            {
+                do_send        = true;
+                colors_dirty   = false;
+                colors_to_send = desired_colors;
+            }
+            else if(active)
+            {
+                auto wake_at = registered ? next_keepalive : retry_after;
+
+                if(now >= wake_at)
+                {
+                    do_send        = true;
+                    colors_dirty   = false;
+                    colors_to_send = desired_colors;
+                }
+            }
+
+            if(!is_shutdown && !do_stop && !do_send)
+            {
+                if(!active)
+                {
+                    cv.wait(lock, [this]
+                    {
+                        return(!running || stop_pending || (active && colors_dirty));
+                    });
+                }
+                else
+                {
+                    auto wake_at = registered ? next_keepalive : retry_after;
+
+                    cv.wait_until(lock, wake_at, [this]
+                    {
+                        return(!running || stop_pending || (active && colors_dirty && registered));
+                    });
+                }
+
+                continue;
+            }
+        }
+
+        if(do_stop)
+        {
+            if(registered)
+            {
+                std::string error_detail;
+
+                if(Post("/stop_game", json({ { "game", GAMESENSE_GAME } }).dump(), error_detail))
+                {
+                    GAMESENSE_LOG(LL_INFO, "[GameSense Plugin] Handed lighting control back to SteelSeries GG");
+                }
+                else
+                {
+                    GAMESENSE_LOG(LL_WARNING, "[GameSense Plugin] Failed to stop GameSense session (%s)", error_detail.c_str());
+                }
+            }
+        }
+
+        if(is_shutdown)
+        {
+            break;
+        }
+
+        if(do_send)
+        {
+            /*---------------------------------------------*\
+            | Re-send colors on keepalive rather than a     |
+            | bare heartbeat: it keeps the event alive and  |
+            | undoes Prism loading its own profile over     |
+            | ours.                                         |
+            \*---------------------------------------------*/
+            if(DeliverColors(colors_to_send))
+            {
+                retry_delay    = GAMESENSE_RETRY_INITIAL;
+                next_keepalive = std::chrono::steady_clock::now() + GAMESENSE_KEEPALIVE_PERIOD;
+            }
+            else
+            {
+                retry_after = std::chrono::steady_clock::now() + retry_delay;
+                retry_delay = std::min(retry_delay * 2, GAMESENSE_RETRY_MAX);
             }
         }
     }
